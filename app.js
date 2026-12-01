@@ -1,7 +1,7 @@
 'use strict';
 /* Vuelta – GTS Super 125 (2022). Alle Daten bleiben lokal im Browser (localStorage). */
 const KEY = 'vespa.logbuch.v1';
-const APP_VERSION = '28';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
+const APP_VERSION = '29';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
