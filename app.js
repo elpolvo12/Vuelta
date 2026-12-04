@@ -1,7 +1,7 @@
 'use strict';
 /* Vuelta – GTS Super 125 (2022). Alle Daten bleiben lokal im Browser (localStorage). */
 const KEY = 'vespa.logbuch.v1';
-const APP_VERSION = '29';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
+const APP_VERSION = '30';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -272,9 +272,10 @@ function onPos(p) {
   /* Bereit: erst losfahren, wenn mehrere Messungen > 10 km/h (zu Fuß zur Vespa zählt nicht) */
   if (rec.state === 'ready') {
     rec.speed = v < 4 ? 0 : v; rec.last = pt;
-    if (v >= 10 && c.accuracy <= 30 && raw < 130) { rec.goN = (rec.goN || 0) + 1; if (rec.goN >= 3) goTrip(pt); } else rec.goN = 0;
+    if (v >= 8 && c.accuracy <= 40 && raw < 130) { rec.goN = (rec.goN || 0) + 1; if (rec.goN >= 3) goTrip(pt); } else rec.goN = Math.max(0, (rec.goN || 0) - 1);
     return;
   }
+  saveDraft();
   if (v >= 8) { rec.stillSince = null; if (rec.state === 'pause') { rec.state = 'go'; hap(1); } }
   if (d < 5) { rec.speed = v < 4 ? 0 : v; return; }
   if (raw > 130) return;
@@ -284,6 +285,7 @@ function onPos(p) {
 }
 async function startTrip() {
   if (!navigator.geolocation) return toast('Kein GPS verfügbar');
+  ttsUnlock();
   rec = { state: 'ready', route: [], lastRt: null, stop: 0, start: new Date().toISOString(), m: 0, zm: [0, 0, 0], speed: 0, max: 0, last: null, weather: null, acc: null, hist: [], heading: null, upd: 0, aqi: null, stillSince: null, target: null };
   clearInterval(autoT); autoT = setInterval(autoTick, 1000); setTimeout(pricePing, 4000);
   watchId = navigator.geolocation.watchPosition(onPos, e => toast('GPS: ' + (e.code === 1 ? 'Zugriff verweigert' : 'kein Signal')), { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
@@ -293,8 +295,21 @@ async function startTrip() {
   render();
 }
 /* Losfahren erkannt: Aufnahme beginnt hier */
+/* iOS erlaubt Sprache erst nach einer Berührung: leise Äußerung beim Tippen entsperrt sie für spätere Ansagen aus dem GPS-Callback */
+let ttsOk = false;
+function ttsUnlock() {
+  if (ttsOk || !('speechSynthesis' in window)) return;
+  try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; u.lang = 'de-DE'; u.onend = () => { ttsOk = true; }; speechSynthesis.speak(u); ttsOk = true; } catch (e) { }
+}
+['pointerdown', 'touchend', 'click'].forEach(ev => document.addEventListener(ev, ttsUnlock, { passive: true }));
 function say(txt) {
-  try { if (!db.settings.voice || !('speechSynthesis' in window)) return; const u = new SpeechSynthesisUtterance(txt); u.lang = 'de-DE'; speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { }
+  try {
+    if (!db.settings.voice || !('speechSynthesis' in window)) return;
+    const u = new SpeechSynthesisUtterance(txt); u.lang = 'de-DE'; u.rate = 1;
+    const vs = speechSynthesis.getVoices(); const v = vs.find(x => x.lang === 'de-DE') || vs.find(x => x.lang && x.lang.slice(0, 2) === 'de'); if (v) u.voice = v;
+    if (speechSynthesis.speaking || speechSynthesis.pending) { speechSynthesis.cancel(); setTimeout(() => { try { speechSynthesis.resume(); speechSynthesis.speak(u); } catch (e) { } }, 120); }
+    else { speechSynthesis.resume(); speechSynthesis.speak(u); }
+  } catch (e) { }
 }
 function goTrip(pt) {
   rec.state = 'go'; rec.start = new Date(Date.now() - 4000).toISOString(); rec.m = 0; rec.zm = [0, 0, 0]; rec.route = []; rec.hist = []; rec.lastRt = null; rec.max = 0; rec.stop = 0; rec.stillSince = null;
@@ -324,6 +339,19 @@ function etaText() {
 async function reWake() {
   if (document.visibilityState === 'visible' && rec && navigator.wakeLock) { try { wake = await navigator.wakeLock.request('screen'); } catch (e) { } }
 }
+/* Laufende Fahrt alle ~10 s sichern: wenn iOS die App beendet, geht nichts verloren */
+const DKEY = 'vuelta.draft.v1'; let draftT = 0;
+function saveDraft(force) {
+  if (!rec || rec.state === 'ready') return; const n = Date.now(); if (!force && n - draftT < 10000) return; draftT = n;
+  try { const { weather, ...r } = rec; localStorage.setItem(DKEY, JSON.stringify({ ...r, wt: weather ? { wind: weather.wind, gust: weather.gust, temp: weather.temp, code: weather.code } : null, saved: n })); } catch (e) { }
+}
+function recoverDraft() {
+  let d = null; try { d = JSON.parse(localStorage.getItem(DKEY)); } catch (e) { }
+  if (!d) return; try { localStorage.removeItem(DKEY); } catch (e) { }
+  if (rec || !d.start || !d.m || d.m < 100) return;
+  d.weather = d.wt || null; d.hist = d.hist || []; d.route = d.route || []; d.zm = d.zm || [0, 0, 0];
+  finishTrip(d, new Date(d.saved || d.upd || Date.now()), false, true);
+}
 function stopTrip(endAt) {
   if (!rec) return;
   clearInterval(autoT);
@@ -331,8 +359,12 @@ function stopTrip(endAt) {
   try { wake && wake.release(); } catch (e) { }
   document.removeEventListener('visibilitychange', reWake);
   unmountDrive();
-  const auto = endAt instanceof Date, end = auto ? endAt : new Date(), dur = Math.max(1, (end - new Date(rec.start)) / 1000), km = rec.m / 1000;
-  const r = rec; rec = null;
+  const auto = endAt instanceof Date, end = auto ? endAt : new Date();
+  const r = rec; rec = null; try { localStorage.removeItem(DKEY); } catch (e) { }
+  finishTrip(r, end, auto);
+}
+function finishTrip(r, end, auto, recovered) {
+  const dur = Math.max(1, (end - new Date(r.start)) / 1000), km = r.m / 1000;
   if (r.state === 'ready') { if (r.pos) db.settings.lastPos = r.pos; notice('Keine Fahrt aufgezeichnet', 'Du bist nicht schneller als 10 km/h gefahren – die Aufnahme hat nicht begonnen.'); save(); return render(); }
   if (auto) { r.stop = Math.max(0, r.stop - (Date.now() - +end) / 1000); r.hist = r.hist.filter(x => x.t <= +end); }
   if (r.pos) { db.settings.lastPos = r.pos; if (km >= 0.1) db.settings.parked = { lat: r.pos.lat, lon: r.pos.lon, t: end.toISOString() }; }
@@ -350,7 +382,7 @@ function stopTrip(endAt) {
     max: Math.round(r.max), avg: Math.round(km / (dur / 3600)), temp: r.weather ? r.weather.temp : null, code: r.weather ? r.weather.code : null,
     commute: km > pk * 0.6 && km < pk * 1.6, zk: r.zm.map(x => Math.round(x / 10) / 100), stops: (r.stops || []).slice(0, 200), spark: sp
   };
-  db.trips.unshift(trip); save(); toast('Fahrt gespeichert: ' + nf(km) + ' km'); render();
+  db.trips.unshift(trip); save(); toast((recovered ? 'Fahrt wiederhergestellt: ' : 'Fahrt gespeichert: ') + nf(km) + ' km'); render();
   nameTrip(trip).then(() => render());
 }
 /* Start/Ziel benennen: Zuhause, Arbeit oder Stadtteil (OpenStreetMap, ohne Schlüssel) */
@@ -1309,7 +1341,7 @@ function viewTrip() {
   <div class="g2">${tile('clock', 'Stillstand', t.stop != null ? Math.round(t.stop / 60) : '–', 'min')}${tile('speed', 'Ø in Bewegung', mvAvg, 'km/h')}${tile('drop', 'Verbrauch ≈', nf(t.km * cons / 100, 2), 'l')}${t.wind != null ? tile('wind', 'Wind · Böen ' + t.gust, t.wind, 'km/h') : tile('route', 'Ø inkl. Stopps', nf(t.km / (t.dur / 3600), 0), 'km/h')}</div>
   <div class="sec">Kategorie</div>
   <div class="g2"><button class="pill${isCom(t) ? ' sel' : ''}" data-a="setcat" data-id="${t.id}" data-v="pendel">${ic('work', 15)} Pendel</button><button class="pill${isCom(t) ? '' : ' sel'}" data-a="setcat" data-id="${t.id}" data-v="freizeit">${ic('route', 15)} Freizeit</button></div>
-  <button class="ghost" style="margin-top:18px;font-size:11px;letter-spacing:.14em" data-a="deltrip" data-id="${t.id}">Fahrt löschen</button>`;
+  <div class="g2" style="margin-top:18px"><button class="sm" data-a="edittrip" data-id="${t.id}">Fahrt bearbeiten</button><button class="sm" data-a="duptrip" data-id="${t.id}">Fahrt duplizieren</button><button class="ghost" style="font-size:11px;letter-spacing:.14em" data-a="deltrip" data-id="${t.id}">Fahrt löschen</button></div>`;
 }
 const LT = { tank: ['Tanken', 'fuel'], service: ['Service', 'wrench'], reifen: ['Reifendruck', 'tire'], notiz: ['Notiz', 'note'] };
 function viewLogbuch() {
@@ -1359,7 +1391,7 @@ function viewMehr() {
   <div class="sec">Weitere</div>
   <button class="actb" data-a="nfctoggle"><span>Schnellstart per NFC</span><span class="chev">${nfcOpen ? '‹' : '›'}</span></button>
   ${nfcOpen ? `<div class="card nfc">${kh('vespa', 'Fahrt per NFC starten')}<div class="rt">iPhone an den Sticker halten, und der Fahrmodus startet.</div><ol class="stp"><li>NFC-Sticker an Lenker oder Helmfach kleben</li><li>Kurzbefehle › Automation › NFC › Sticker scannen</li><li>Aktion „URL öffnen“ mit dem Link unten, „Sofort ausführen“ an</li></ol><div class="r" style="margin-top:12px;gap:8px"><button class="sm" data-a="nfccopy">${ic('note', 13)} Link kopieren</button></div></div>` : ''}
-  <p class="mu" style="text-align:center;margin-top:18px">Vuelta · Version ${APP_VERSION} · 26.11.2026</p>`;
+  <p class="mu" style="text-align:center;margin-top:18px">Vuelta · Version ${APP_VERSION} · 04.12.2026</p>`;
 }
 let nfcOpen = false;
 function dockHTML() {
@@ -1567,6 +1599,27 @@ const actions = {
     o => { db.logs.push({ id: uid(), type: 'reifen', date: o.date || today(), front: o.front, rear: o.rear }); toast('Gespeichert'); }); },
   notiz() { openSheet('Notiz', [{ n: 'date', l: 'Datum', type: 'date', v: today() }, { n: 'text', l: 'Notiz', type: 'area' }], o => { if (o.text) db.logs.push({ id: uid(), type: 'notiz', date: o.date || today(), text: o.text }); }); },
   dellog(el) { if (confirm('Eintrag löschen?')) { db.logs = db.logs.filter(l => l.id !== el.dataset.id); save(); render(); } },
+  edittrip(el) {
+    const t = db.trips.find(x => x.id === el.dataset.id); if (!t) return;
+    const s = new Date(t.start), p2 = n => String(n).padStart(2, '0'), ld = d => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+    openSheet('Fahrt bearbeiten', [{ n: 'date', l: 'Datum', type: 'date', v: ld(s) }, { n: 'time', l: 'Uhrzeit (Start)', type: 'time', v: p2(s.getHours()) + ':' + p2(s.getMinutes()) }, { n: 'km', l: 'Kilometer', type: 'number', v: t.km }, { n: 'min', l: 'Dauer (Minuten)', type: 'number', v: Math.round(t.dur / 60) }, { n: 'from', l: 'Von', v: t.from || '' }, { n: 'to', l: 'Nach', v: t.to || '' }, { n: 'pend', l: 'Pendelfahrt', type: 'check', v: isCom(t) }],
+      o => {
+        if (!o.km || o.km <= 0) return toast('Kilometer fehlen');
+        const st = new Date((o.date || ld(s)) + 'T' + (o.time || '08:00') + ':00'); if (isNaN(st)) return toast('Datum ungültig');
+        const dur = Math.max(60, Math.round((o.min || t.dur / 60) * 60));
+        Object.assign(t, { start: st.toISOString(), end: new Date(+st + dur * 1000).toISOString(), km: Math.round(o.km * 100) / 100, dur, avg: Math.round(o.km / (dur / 3600)), cat: o.pend ? 'pendel' : 'freizeit' });
+        if (t.max && t.max < t.avg) t.max = t.avg;
+        if (o.from) t.from = o.from; else delete t.from; if (o.to) t.to = o.to; else delete t.to;
+        db.trips.sort((a, b) => b.start.localeCompare(a.start)); toast('Fahrt geändert');
+      });
+  },
+  /* Kopie anlegen (gleiche Daten, neue ID) und gleich zum Anpassen öffnen */
+  duptrip(el) {
+    const t = db.trips.find(x => x.id === el.dataset.id); if (!t) return;
+    const c = JSON.parse(JSON.stringify(t)); c.id = uid(); c.start = new Date(+new Date(t.start) + 1000).toISOString(); c.end = new Date(+new Date(t.end) + 1000).toISOString();
+    db.trips.push(c); db.trips.sort((a, b) => b.start.localeCompare(a.start)); tripSel = c.id; save(); render(); toast('Kopie angelegt');
+    actions.edittrip({ dataset: { id: c.id } });
+  },
   deltrip(el) { if (confirm('Fahrt löschen?')) { db.trips = db.trips.filter(l => l.id !== el.dataset.id); sub = null; save(); render(); } },
   manualtrip() { openSheet('Fahrt nachtragen', [{ n: 'date', l: 'Datum', type: 'date', v: today() }, { n: 'time', l: 'Uhrzeit (Start)', type: 'time', v: '08:00' }, { n: 'km', l: 'Kilometer', type: 'number', v: db.settings.pendelKm }, { n: 'min', l: 'Dauer (Minuten)', type: 'number', v: 25 }],
     o => { if (!o.km) return; const s = new Date((o.date || today()) + 'T' + (o.time || '08:00') + ':00'); const dur = (o.min || 20) * 60;
@@ -1635,7 +1688,7 @@ function zoomable() {
   let lt = 0; document.addEventListener('touchend', e => { const el = e.target.closest('.zm'); if (!el || e.changedTouches.length !== 1) return; const n = Date.now(); if (n - lt < 300) { el._z = null; el.firstElementChild.style.transition = 'transform .25s'; el.firstElementChild.style.transform = ''; setTimeout(() => el.firstElementChild.style.transition = '', 260); } lt = n; }, { passive: true });
 }
 function init() {
-  load(); save(); zoomable();
+  load(); save(); zoomable(); recoverDraft();
   if (/[?&#]start\b/.test(location.search + location.hash)) { history.replaceState(null, '', location.pathname); setTimeout(() => { if (!rec) startTrip(); }, 400); }
   document.addEventListener('click', e => {
     const t = e.target.closest('[data-t]'); if (t && t.closest('#tabs')) { const a = ORD.indexOf(tab), b = ORD.indexOf(t.dataset.t); if (a === b && !sub) return; slideTo(t.dataset.t, b >= a ? 1 : -1); return; }
