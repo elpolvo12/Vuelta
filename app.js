@@ -1,7 +1,7 @@
 'use strict';
 /* Vuelta – GTS Super 125 (2022). Alle Daten bleiben lokal im Browser (localStorage). */
 const KEY = 'vespa.logbuch.v1';
-const APP_VERSION = '29';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
+const APP_VERSION = '30';   /* bei jeder Änderung hochzählen – zusammen mit version.json */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -253,6 +253,20 @@ const zcol = v => ZCOL[zoneOf(v)];
 
 /* ---------- Fahrt-Aufzeichnung ---------- */
 let rec = null, watchId = null, wake = null, lastWeather = null, drv = null;
+/* Laufende Aufnahme sichern, damit sie nicht verloren geht, wenn iOS die App beendet */
+const RECKEY = 'vespa.rec.v1'; let snapAt = 0;
+function snapRec() {
+  if (!rec || rec.state === 'ready' || Date.now() - snapAt < 5000) return; snapAt = Date.now();
+  try { localStorage.setItem(RECKEY, JSON.stringify({ ...rec, savedAt: Date.now() })); } catch (e) { }
+}
+function recoverRec() {
+  let s = null; try { s = JSON.parse(localStorage.getItem(RECKEY)); } catch (e) { }
+  try { localStorage.removeItem(RECKEY); } catch (e) { }
+  if (!s || !s.start) return;
+  rec = s;
+  const last = s.upd || s.savedAt || Date.now(), end = new Date(Math.max(last, +new Date(s.start)));
+  stopTrip(end); toast('Unterbrochene Fahrt gespeichert');
+}
 function onPos(p) {
   if (!rec) return;
   const c = p.coords, pt = { lat: c.latitude, lon: c.longitude, t: p.timestamp || Date.now() };
@@ -307,6 +321,7 @@ function goTrip(pt) {
 let autoT = null;
 function autoTick() {
   if (!rec || rec.state === 'ready') return;
+  snapRec();
   const now = Date.now(), stale = now - (rec.upd || 0) > 7000, slow = stale || rec.speed < 3;
   if (slow) { if (!rec.stillSince) rec.stillSince = now; } else { if (rec.stillSince && rec.state === 'go' && rec.pos) { const d = (now - rec.stillSince) / 1000; if (d >= 8 && d < 60) (rec.stops = rec.stops || []).push([+rec.pos.lat.toFixed(5), +rec.pos.lon.toFixed(5), Math.round(d)]); } rec.stillSince = null; }
   if (!rec.stillSince) return;
@@ -326,6 +341,7 @@ async function reWake() {
 }
 function stopTrip(endAt) {
   if (!rec) return;
+  try { localStorage.removeItem(RECKEY); } catch (e) { }
   clearInterval(autoT);
   navigator.geolocation.clearWatch(watchId);
   try { wake && wake.release(); } catch (e) { }
@@ -1635,7 +1651,7 @@ function zoomable() {
   let lt = 0; document.addEventListener('touchend', e => { const el = e.target.closest('.zm'); if (!el || e.changedTouches.length !== 1) return; const n = Date.now(); if (n - lt < 300) { el._z = null; el.firstElementChild.style.transition = 'transform .25s'; el.firstElementChild.style.transform = ''; setTimeout(() => el.firstElementChild.style.transition = '', 260); } lt = n; }, { passive: true });
 }
 function init() {
-  load(); save(); zoomable();
+  load(); save(); zoomable(); recoverRec();
   if (/[?&#]start\b/.test(location.search + location.hash)) { history.replaceState(null, '', location.pathname); setTimeout(() => { if (!rec) startTrip(); }, 400); }
   document.addEventListener('click', e => {
     const t = e.target.closest('[data-t]'); if (t && t.closest('#tabs')) { const a = ORD.indexOf(tab), b = ORD.indexOf(t.dataset.t); if (a === b && !sub) return; slideTo(t.dataset.t, b >= a ? 1 : -1); return; }
